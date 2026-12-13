@@ -8,9 +8,9 @@ let db = cargar();
 function cargar() {
   try {
     const d = JSON.parse(localStorage.getItem(KEY));
-    if (d && Array.isArray(d.cuentas)) return Object.assign({ movs: [], pagos: {}, ultima: null }, d);
+    if (d && Array.isArray(d.cuentas)) return Object.assign({ movs: [], pagos: [], ultima: null }, d);
   } catch (e) { /* datos dañados: se empieza de cero */ }
-  return { cuentas: [], movs: [], pagos: {}, ultima: null };
+  return { cuentas: [], movs: [], pagos: [], ultima: null };
 }
 function guardar() { localStorage.setItem(KEY, JSON.stringify(db)); }
 
@@ -47,27 +47,54 @@ function periodoDe(c, fecha) {
 }
 const cierreDe = (c, P) => diaDe(P, corte(c));
 const vencDe = (c, P) => esTarjeta(c) && c.venc <= c.cierre ? diaDe(sumarMes(P, 1), c.venc) : diaDe(P, c.venc);
-const pagado = (c, P) => !!db.pagos[c.id + '|' + P];
+const r2 = n => Math.round(n * 100) / 100;
 const movsDe = (c, P) => db.movs.filter(m => m.cuentaId === c.id && (!P || m.periodo === P));
-const total = (c, P) => movsDe(c, P).reduce((s, m) => s + m.monto, 0);
+const pagosDe = (c, P) => db.pagos.filter(p => p.cuentaId === c.id && (!P || p.periodo === P));
+const gastos = (c, P) => movsDe(c, P).reduce((s, m) => s + m.monto, 0);
+const pagadoEn = (c, P) => pagosDe(c, P).reduce((s, p) => s + p.monto, 0);
 
-// El período "a pagar": el más viejo sin pagar; si no hay deuda vieja, el que está en curso.
+// Lo que queda sin pagar de un período ya vencido pasa al siguiente como "saldo anterior".
+function arrastre(c, P) {
+  const desde = [...movsDe(c), ...pagosDe(c)].reduce((min, x) => x.periodo < min ? x.periodo : min, P);
+  const h = hoy();
+  let arr = 0;
+  for (let Q = desde; Q < P; Q = sumarMes(Q, 1)) {
+    const saldoQ = arr + gastos(c, Q) - pagadoEn(c, Q);
+    arr = vencDe(c, Q) < h ? saldoQ : 0;
+  }
+  return r2(arr);
+}
+const saldo = (c, P) => r2(arrastre(c, P) + gastos(c, P) - pagadoEn(c, P));
+
+// El período a mostrar: el resumen cerrado que todavía no venció (si queda algo por pagar) o el que está en curso.
 function periodoActual(c) {
-  const enCurso = periodoDe(c, ymd(hoy()));
-  const viejos = [...new Set(movsDe(c).map(m => m.periodo))].filter(P => P < enCurso && !pagado(c, P)).sort();
-  if (viejos.length) return viejos[0];
-  let P = enCurso;
-  while (pagado(c, P)) P = sumarMes(P, 1);
-  return P;
+  const enCurso = periodoDe(c, ymd(hoy())), ant = sumarMes(enCurso, -1);
+  return vencDe(c, ant) >= hoy() && saldo(c, ant) > 0 ? ant : enCurso;
 }
 function estado(c, P) {
-  if (pagado(c, P)) return { t: 'Pagada ✓', k: 'ok' };
-  const h = hoy(), v = vencDe(c, P), dias = Math.round((v - h) / 864e5);
-  if (dias < 0) return { t: `Vencida el ${dm(v)}`, k: 'bad' };
-  if (dias === 0) return { t: 'Vence hoy', k: 'bad' };
-  if (dias <= 5) return { t: dias === 1 ? 'Vence mañana' : `Vence en ${dias} días`, k: 'warn' };
-  if (esTarjeta(c) && h <= cierreDe(c, P)) return { t: `Cierra ${dm(cierreDe(c, P))} · Vence ${dm(v)}`, k: '' };
-  return { t: `Vence ${dm(v)}`, k: '' };
+  const s = saldo(c, P), pg = pagadoEn(c, P), h = hoy(), v = vencDe(c, P), dias = Math.round((v - h) / 864e5);
+  if (s < 0) return { t: `Saldo a favor ${plata(-s)}`, k: 'ok' };
+  if (s === 0 && (pg > 0 || gastos(c, P) > 0)) return { t: 'Pagado ✓', k: 'ok' };
+  if (dias < 0) return s > 0 ? { t: `Vencido · ${plata(s)} pasó al siguiente`, k: 'bad' } : { t: `Venció ${dm(v)}`, k: '' };
+  const parcial = pg > 0 && s > 0 ? 'Pago parcial · ' : '';
+  if (dias === 0) return { t: parcial + 'Vence hoy', k: 'bad' };
+  if (dias <= 5) return { t: parcial + (dias === 1 ? 'Vence mañana' : `Vence en ${dias} días`), k: 'warn' };
+  if (!parcial && esTarjeta(c) && h <= cierreDe(c, P)) return { t: `Cierra ${dm(cierreDe(c, P))} · Vence ${dm(v)}`, k: '' };
+  return { t: parcial + `Vence ${dm(v)}`, k: '' };
+}
+
+// Pasa los datos de la versión con "marcar como pagada" a pagos con monto.
+function migrar() {
+  if (Array.isArray(db.pagos)) return;
+  const viejos = db.pagos || {};
+  db.pagos = [];
+  Object.keys(viejos).sort((a, b) => a.split('|')[1].localeCompare(b.split('|')[1])).forEach(k => {
+    const [id, P] = k.split('|'), c = cuenta(id);
+    if (!c) return;
+    const s = saldo(c, P);
+    if (s > 0) db.pagos.push({ id: uid(), cuentaId: id, periodo: P, monto: s, fecha: typeof viejos[k] === 'string' ? viejos[k] : ymd(hoy()) });
+  });
+  guardar();
 }
 function nombrePeriodo(P) {
   const [y, m] = P.split('-').map(Number);
@@ -85,6 +112,14 @@ function formatearMonto(v) {
 }
 const leerMonto = s => { const n = parseFloat(String(s).replace(/\./g, '').replace(',', '.')); return isFinite(n) ? Math.round(n * 100) / 100 : 0; };
 const montoATexto = n => formatearMonto(String(n).replace('.', ','));
+function campoMonto(input, alCambiar) {
+  input.addEventListener('input', e => {
+    let v = input.value;
+    if (e.data === '.') v = v.slice(0, input.selectionStart - 1) + ',' + v.slice(input.selectionStart);
+    input.value = formatearMonto(v);
+    if (alCambiar) alCambiar();
+  });
+}
 
 /* ---------- Imagen ---------- */
 const iniciales = n => (n || '').trim().split(/\s+/).slice(0, 2).map(w => w[0] || '').join('').toUpperCase() || '?';
@@ -143,6 +178,7 @@ function route() {
   else if (p[0] === 'cuenta' && p[1]) vistaCuenta(p[1], q);
   else if (p[0] === 'cuenta-nueva') vistaFormCuenta(null);
   else if (p[0] === 'gasto') vistaGasto(p[1], q);
+  else if (p[0] === 'pago') vistaPago(p[1], q);
   else vistaInicio();
   const a = $('#atras');
   if (a) a.onclick = () => atras(a.dataset.f || '#/');
@@ -150,12 +186,12 @@ function route() {
 window.addEventListener('hashchange', () => { registrar(location.hash || '#/'); route(); });
 // Al volver a la app otro día, refresca los "vence en X días" (salvo en formularios).
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && !/gasto|editar|nueva/.test(location.hash)) route();
+  if (document.visibilityState === 'visible' && !/gasto|pago|editar|nueva/.test(location.hash)) route();
 });
 
 /* ---------- Vistas ---------- */
 function vistaInicio() {
-  const items = db.cuentas.map(c => { const P = periodoActual(c); return { c, P, t: total(c, P), v: vencDe(c, P) }; })
+  const items = db.cuentas.map(c => { const P = periodoActual(c); return { c, P, t: Math.max(0, saldo(c, P)), v: vencDe(c, P) }; })
     .sort((a, b) => a.v - b.v);
   const suma = items.reduce((s, i) => s + i.t, 0);
   app.innerHTML = `
@@ -180,11 +216,13 @@ function vistaCuenta(id, q) {
   const c = cuenta(id);
   if (!c) return reemplazar('#/');
   const P = q.get('p') || periodoActual(c);
-  const ms = movsDe(c, P).sort((a, b) => b.fecha.localeCompare(a.fecha) || (b.cuota || 0) - (a.cuota || 0));
-  const pg = pagado(c, P), e = estado(c, P);
+  const ms = movsDe(c, P), ps = pagosDe(c, P), arr = arrastre(c, P), tg = gastos(c, P), tp = pagadoEn(c, P), e = estado(c, P);
+  const filas = [...ms.map(m => ({ ...m, esPago: false })), ...ps.map(p => ({ ...p, esPago: true }))]
+    .sort((a, b) => b.fecha.localeCompare(a.fecha) || b.esPago - a.esPago || (b.cuota || 0) - (a.cuota || 0));
   const tipoP = esTarjeta(c) ? 'Resumen' : 'Factura';
   const linea = esTarjeta(c) ? `Cierra ${dm(cierreDe(c, P))} · Vence ${dm(vencDe(c, P))}` : `Vence ${dm(vencDe(c, P))}`;
-  const izq = pg || e.k ? `<span class="${e.k}">${e.t}</span>` : `<span>${ms.length} ${ms.length === 1 ? 'gasto' : 'gastos'}</span>`;
+  const izq = e.k ? `<span class="${e.k}">${e.t}</span>` : `<span>${ms.length} ${ms.length === 1 ? 'gasto' : 'gastos'}</span>`;
+  const desglose = arr || tp ? [`Gastos ${plata(tg)}`, arr ? `Saldo anterior ${plata(arr)}` : '', tp ? `Pagado ${plata(tp)}` : ''].filter(Boolean).join(' · ') : '';
   app.innerHTML = `
   <header class="hdr">
     <button class="icon" id="atras" aria-label="Volver">←</button>${avatar(c, 'big')}
@@ -197,22 +235,21 @@ function vistaCuenta(id, q) {
       <div><div class="l">${tipoP} ${nombrePeriodo(P)}</div><div class="l2">${linea}</div></div>
       <button class="icon" data-p="${sumarMes(P, 1)}" aria-label="Siguiente">›</button>
     </div>
-    <div class="v">${plata(total(c, P))}</div>
-    <div class="r">${izq}<button class="pay ${pg ? 'on' : ''}" id="pagar">${pg ? 'Desmarcar' : 'Marcar como pagada'}</button></div>
+    ${desglose ? `<div class="falta">Falta pagar</div>` : ''}
+    <div class="v">${plata(desglose ? saldo(c, P) : tg)}</div>
+    ${desglose ? `<div class="desglose">${desglose}</div>` : ''}
+    <div class="r">${izq}<a class="pay" href="#/pago?cuenta=${c.id}&p=${P}">Registrar pago</a></div>
   </section>
   <main>
-    ${ms.map(m => `<a class="mov" href="#/gasto/${m.id}">
-      <div><b>${esc(m.detalle || 'Gasto')}${m.cuotas > 1 ? ` (${m.cuota}/${m.cuotas})` : ''}</b><div class="dt">${dm(aFecha(m.fecha))}</div></div>
-      <b>${plata(m.monto)}</b></a>`).join('') || `<div class="empty">Sin gastos en este ${tipoP.toLowerCase()}.</div>`}
+    ${filas.map(f => f.esPago
+      ? `<a class="mov pago" href="#/pago/${f.id}"><div><b>Pago</b><div class="dt">${dm(aFecha(f.fecha))}</div></div><b>− ${plata(f.monto)}</b></a>`
+      : `<a class="mov" href="#/gasto/${f.id}">
+      <div><b>${esc(f.detalle || 'Gasto')}${f.cuotas > 1 ? ` (${f.cuota}/${f.cuotas})` : ''}</b><div class="dt">${dm(aFecha(f.fecha))}</div></div>
+      <b>${plata(f.monto)}</b></a>`).join('')}
+    ${arr ? `<div class="mov"><div><b>Saldo anterior</b><div class="dt">De ${nombrePeriodo(sumarMes(P, -1)).toLowerCase()}</div></div><b>${plata(arr)}</b></div>` : ''}
+    ${filas.length || arr ? '' : `<div class="empty">Sin gastos en ${esTarjeta(c) ? "este resumen" : "esta factura"}.</div>`}
   </main>
   <a class="fab" href="#/gasto?cuenta=${c.id}" aria-label="Cargar gasto">+</a>`;
-  $('#pagar').onclick = () => {
-    const k = c.id + '|' + P;
-    if (pg) delete db.pagos[k]; else db.pagos[k] = ymd(hoy());
-    guardar();
-    reemplazar(`#/cuenta/${c.id}?p=${P}`);
-    if (!pg) toast(`${tipoP} marcado como pagado`);
-  };
   $$('[data-p]').forEach(b => b.onclick = () => reemplazar(`#/cuenta/${c.id}?p=${b.dataset.p}`));
 }
 
@@ -245,12 +282,7 @@ function vistaGasto(movId, q) {
     if (enCuotas) hint.textContent = `Cuota ${m.cuota} de ${m.cuotas}. Solo se modifica esta cuota.`;
     else hint.textContent = !$('#fcuotas').hidden && n > 1 && v ? `${n} cuotas de ${plata(v / n)}` : '';
   };
-  monto.addEventListener('input', e => {
-    let v = monto.value;
-    if (e.data === '.') v = v.slice(0, monto.selectionStart - 1) + ',' + v.slice(monto.selectionStart);
-    monto.value = formatearMonto(v);
-    refrescar();
-  });
+  campoMonto(monto, refrescar);
   cuotas.onchange = refrescar;
   $$('.gi').forEach(b => b.onclick = () => {
     if (enCuotas) return;
@@ -301,6 +333,45 @@ function vistaGasto(movId, q) {
     }
     guardar();
     atras(`#/cuenta/${m.cuentaId}`);
+  };
+}
+
+function vistaPago(pagoId, q) {
+  const pg = pagoId ? db.pagos.find(x => x.id === pagoId) : null;
+  if (pagoId && !pg) return reemplazar('#/');
+  const c = cuenta(pg ? pg.cuentaId : q.get('cuenta'));
+  if (!c) return reemplazar('#/');
+  const P = pg ? pg.periodo : (q.get('p') || periodoActual(c));
+  const falta = saldo(c, P);
+  app.innerHTML = `
+  <header class="bar"><button class="icon" id="atras" data-f="#/cuenta/${c.id}?p=${P}" aria-label="Volver">←</button><div class="title">${pg ? 'Editar pago' : 'Registrar pago'}</div></header>
+  <div class="pick">${avatar(c, 'big')}<div><div class="n">${esc(c.nombre)}</div><div class="d">${esTarjeta(c) ? 'Resumen' : 'Factura'} ${nombrePeriodo(P).toLowerCase()}</div></div></div>
+  <input class="amount" id="monto" inputmode="decimal" enterkeyhint="done" placeholder="$ 0" autocomplete="off" value="${pg ? montoATexto(pg.monto) : falta > 0 ? montoATexto(falta) : ''}">
+  <div class="hint">${falta > 0 ? `Falta pagar ${plata(falta)}` : 'No queda nada por pagar'}${pg ? '' : ' · Cambiá el monto si es un pago parcial'}</div>
+  <label class="field">Fecha<input id="fecha" type="date" value="${pg ? pg.fecha : ymd(hoy())}"></label>
+  <button class="btn" id="ok">Guardar pago</button>
+  ${pg ? '<button class="btn danger" id="borrar">Eliminar</button>' : ''}`;
+
+  const monto = $('#monto');
+  campoMonto(monto);
+  monto.addEventListener('focus', () => monto.select());
+  const guardarPago = () => {
+    const v = leerMonto(monto.value);
+    if (!v) { monto.focus(); return toast('Ingresá un monto'); }
+    const fecha = $('#fecha').value || ymd(hoy());
+    if (pg) Object.assign(pg, { monto: v, fecha });
+    else db.pagos.push({ id: uid(), cuentaId: c.id, periodo: P, monto: v, fecha });
+    guardar();
+    atras(`#/cuenta/${c.id}?p=${P}`);
+    toast('Pago guardado');
+  };
+  $('#ok').onclick = guardarPago;
+  monto.addEventListener('keydown', e => { if (e.key === 'Enter') guardarPago(); });
+  if (pg) $('#borrar').onclick = () => {
+    if (!confirm('¿Eliminar este pago?')) return;
+    db.pagos = db.pagos.filter(x => x.id !== pg.id);
+    guardar();
+    atras(`#/cuenta/${c.id}?p=${P}`);
   };
 }
 
@@ -356,7 +427,7 @@ function vistaFormCuenta(id) {
     if (!confirm(`¿Eliminar "${orig.nombre}" y todos sus gastos?`)) return;
     db.cuentas = db.cuentas.filter(x => x.id !== orig.id);
     db.movs = db.movs.filter(x => x.cuentaId !== orig.id);
-    Object.keys(db.pagos).forEach(k => { if (k.startsWith(orig.id + '|')) delete db.pagos[k]; });
+    db.pagos = db.pagos.filter(x => x.cuentaId !== orig.id);
     if (db.ultima === orig.id) db.ultima = null;
     guardar();
     reemplazar('#/');
@@ -406,7 +477,8 @@ function importar() {
       const d = JSON.parse(await i.files[0].text());
       if (!Array.isArray(d.cuentas) || !Array.isArray(d.movs)) throw new Error();
       if (!confirm('Esto reemplaza todos los datos actuales por los de la copia. ¿Continuar?')) return;
-      db = Object.assign({ pagos: {}, ultima: null }, d);
+      db = Object.assign({ pagos: [], ultima: null }, d);
+      migrar();
       guardar();
       reemplazar('#/');
       toast('Copia restaurada');
@@ -418,4 +490,5 @@ function importar() {
 /* ---------- Inicio ---------- */
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
+migrar();
 route();
