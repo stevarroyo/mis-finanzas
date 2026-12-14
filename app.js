@@ -40,13 +40,24 @@ function diaDe(P, dia) {
   return new Date(y, m - 1, Math.min(dia, new Date(y, m, 0).getDate()));
 }
 const esTarjeta = c => c.tipo === 'tarjeta';
-const corte = c => esTarjeta(c) ? c.cierre : c.venc;
-function periodoDe(c, fecha) {
-  const P = fecha.slice(0, 7);
-  return aFecha(fecha) <= diaDe(P, corte(c)) ? P : sumarMes(P, 1);
+// Cada cuenta guarda los días habituales (c.cierre, c.venc) y, por período, las fechas exactas
+// si se cargaron (c.fechas['AAAA-MM'] = { cierre, venc }), porque el banco las cambia cada mes.
+function vencDe(c, P) {
+  const f = c.fechas && c.fechas[P];
+  if (f && f.venc) return aFecha(f.venc);
+  return esTarjeta(c) && c.venc <= c.cierre ? diaDe(sumarMes(P, 1), c.venc) : diaDe(P, c.venc);
 }
-const cierreDe = (c, P) => diaDe(P, corte(c));
-const vencDe = (c, P) => esTarjeta(c) && c.venc <= c.cierre ? diaDe(sumarMes(P, 1), c.venc) : diaDe(P, c.venc);
+function cierreDe(c, P) {
+  if (!esTarjeta(c)) return vencDe(c, P);
+  const f = c.fechas && c.fechas[P];
+  return f && f.cierre ? aFecha(f.cierre) : diaDe(P, c.cierre);
+}
+function periodoDe(c, fecha) {
+  const d = aFecha(fecha);
+  let P = sumarMes(fecha.slice(0, 7), -1);
+  for (let i = 0; i < 3 && d > cierreDe(c, P); i++) P = sumarMes(P, 1);
+  return P;
+}
 const r2 = n => Math.round(n * 100) / 100;
 const movsDe = (c, P) => db.movs.filter(m => m.cuentaId === c.id && (!P || m.periodo === P));
 const pagosDe = (c, P) => db.pagos.filter(p => p.cuentaId === c.id && (!P || p.periodo === P));
@@ -69,7 +80,8 @@ const saldo = (c, P) => r2(arrastre(c, P) + gastos(c, P) - pagadoEn(c, P));
 // El período a mostrar: el resumen cerrado que todavía no venció (si queda algo por pagar) o el que está en curso.
 function periodoActual(c) {
   const enCurso = periodoDe(c, ymd(hoy())), ant = sumarMes(enCurso, -1);
-  return vencDe(c, ant) >= hoy() && saldo(c, ant) > 0 ? ant : enCurso;
+  const antPagado = saldo(c, ant) <= 0 && pagadoEn(c, ant) > 0;
+  return vencDe(c, ant) >= hoy() && !antPagado ? ant : enCurso;
 }
 function estado(c, P) {
   const s = saldo(c, P), pg = pagadoEn(c, P), h = hoy(), v = vencDe(c, P), dias = Math.round((v - h) / 864e5);
@@ -232,7 +244,7 @@ function vistaCuenta(id, q) {
   <section class="sum">
     <div class="per">
       <button class="icon" data-p="${sumarMes(P, -1)}" aria-label="Anterior">‹</button>
-      <div><div class="l">${tipoP} ${nombrePeriodo(P)}</div><div class="l2">${linea}</div></div>
+      <div><div class="l">${tipoP} ${nombrePeriodo(P)}</div><button class="l2 fechas" id="fechas">${linea} ✎</button></div>
       <button class="icon" data-p="${sumarMes(P, 1)}" aria-label="Siguiente">›</button>
     </div>
     ${desglose ? `<div class="falta">Falta pagar</div>` : ''}
@@ -249,7 +261,8 @@ function vistaCuenta(id, q) {
     ${arr ? `<div class="mov"><div><b>Saldo anterior</b><div class="dt">De ${nombrePeriodo(sumarMes(P, -1)).toLowerCase()}</div></div><b>${plata(arr)}</b></div>` : ''}
     ${filas.length || arr ? '' : `<div class="empty">Sin gastos en ${esTarjeta(c) ? "este resumen" : "esta factura"}.</div>`}
   </main>
-  <a class="fab" href="#/gasto?cuenta=${c.id}" aria-label="Cargar gasto">+</a>`;
+  <a class="fab" href="#/gasto?cuenta=${c.id}&p=${P}" aria-label="Cargar gasto">+</a>`;
+  $('#fechas').onclick = () => editarFechas(c, P);
   $$('[data-p]').forEach(b => b.onclick = () => reemplazar(`#/cuenta/${c.id}?p=${b.dataset.p}`));
 }
 
@@ -270,6 +283,7 @@ function vistaGasto(movId, q) {
   <input class="amount" id="monto" inputmode="decimal" enterkeyhint="done" placeholder="$ 0" autocomplete="off" value="${m ? montoATexto(m.monto) : ''}">
   <label class="field">Detalle<input id="detalle" placeholder="Opcional" maxlength="60" enterkeyhint="done" value="${esc(m?.detalle || '')}"></label>
   <label class="field">Fecha<input id="fecha" type="date" value="${m ? m.fecha : ymd(hoy())}" ${enCuotas ? 'disabled' : ''}></label>
+  <label class="field" id="lper">Resumen<select id="periodo" ${enCuotas ? 'disabled' : ''}></select></label>
   <label class="field" id="fcuotas">Cuotas<select id="cuotas">${Array.from({ length: 24 }, (_, i) => `<option>${i + 1}</option>`).join('')}</select></label>
   <div class="hint" id="hint"></div>
   <button class="btn" id="ok">Guardar</button>
@@ -284,10 +298,24 @@ function vistaGasto(movId, q) {
   };
   campoMonto(monto, refrescar);
   cuotas.onchange = refrescar;
+  // Resumen al que va el gasto: el que se estaba mirando, o el que corresponde por la fecha.
+  let perSel = m ? m.periodo : q.get('p'), elegido = !!perSel;
+  const opcionesPer = () => {
+    const c = cuenta(sel), base = periodoActual(c), f = $('#fecha').value || ymd(hoy());
+    if (!elegido) perSel = periodoDe(c, f);
+    const ps = [...new Set([sumarMes(base, -1), base, sumarMes(base, 1), periodoDe(c, f), perSel])].sort();
+    $('#periodo').innerHTML = ps.map(P => `<option value="${P}" ${P === perSel ? 'selected' : ''}>Vence ${dm(vencDe(c, P))}</option>`).join('');
+    $('#lper').firstChild.textContent = esTarjeta(c) ? 'Resumen' : 'Factura';
+  };
+  $('#periodo').onchange = () => { perSel = $('#periodo').value; elegido = true; };
+  $('#fecha').addEventListener('change', opcionesPer);
+  opcionesPer();
   $$('.gi').forEach(b => b.onclick = () => {
     if (enCuotas) return;
     sel = b.dataset.id;
     $$('.gi').forEach(x => x.classList.toggle('sel', x === b));
+    elegido = false;
+    opcionesPer();
     refrescar();
     if (!m) monto.focus();
   });
@@ -301,11 +329,11 @@ function vistaGasto(movId, q) {
     let destino;
     if (m) {
       m.monto = v; m.detalle = detalle;
-      if (!enCuotas) { m.cuentaId = sel; m.fecha = fecha; m.periodo = periodoDe(c, fecha); }
+      if (!enCuotas) { m.cuentaId = sel; m.fecha = fecha; m.periodo = perSel; }
       destino = m.periodo;
     } else {
       const n = esTarjeta(c) ? +cuotas.value : 1;
-      const base = periodoDe(c, fecha), grupo = n > 1 ? uid() : undefined;
+      const base = perSel, grupo = n > 1 ? uid() : undefined;
       let resto = v;
       for (let i = 1; i <= n; i++) {
         const parte = i < n ? Math.round(v / n * 100) / 100 : Math.round(resto * 100) / 100;
@@ -375,6 +403,29 @@ function vistaPago(pagoId, q) {
   };
 }
 
+function editarFechas(c, P) {
+  const tarjeta = esTarjeta(c), hoja = document.createElement('div');
+  hoja.className = 'sheet-bg';
+  hoja.innerHTML = `<div class="sheet">
+    <div class="sheet-t">Fechas ${tarjeta ? 'del resumen' : 'de la factura'} de ${nombrePeriodo(P).toLowerCase()}</div>
+    ${tarjeta ? `<label class="field">Cierre<input id="fc" type="date" value="${ymd(cierreDe(c, P))}"></label>` : ''}
+    <label class="field">Vencimiento<input id="fv" type="date" value="${ymd(vencDe(c, P))}"></label>
+    <button class="btn" id="fok">Guardar</button>
+    <button class="cancel" data-x>Cancelar</button></div>`;
+  const cerrar = () => hoja.remove();
+  hoja.onclick = e => { if (e.target === hoja || 'x' in e.target.dataset) cerrar(); };
+  document.body.append(hoja);
+  $('#fok', hoja).onclick = () => {
+    const fc = tarjeta ? $('#fc', hoja).value : null, fv = $('#fv', hoja).value;
+    if (!fv || (tarjeta && !fc)) return toast('Completá las fechas');
+    if (tarjeta && fv <= fc) return toast('El vencimiento tiene que ser después del cierre');
+    c.fechas = { ...(c.fechas || {}), [P]: tarjeta ? { cierre: fc, venc: fv } : { venc: fv } };
+    guardar();
+    cerrar();
+    route();
+  };
+}
+
 function vistaFormCuenta(id) {
   const orig = id ? cuenta(id) : null;
   if (id && !orig) return reemplazar('#/');
@@ -388,8 +439,9 @@ function vistaFormCuenta(id) {
   <div class="colors" id="colores">${COLORES.map(col => `<button type="button" class="sw" data-col="${col}" style="background:${col}" aria-label="Color"></button>`).join('')}</div>
   <label class="field">Nombre<input id="nombre" placeholder="Ej: Visa Galicia" maxlength="30" value="${esc(c.nombre)}"></label>
   <div class="seg"><button type="button" data-t="tarjeta">Tarjeta</button><button type="button" data-t="servicio">Servicio</button></div>
-  <label class="field" id="fcierre">Día de cierre<input id="cierre" type="number" inputmode="numeric" min="1" max="31" placeholder="1 a 31" value="${c.cierre || ''}"></label>
-  <label class="field">Día de vencimiento<input id="venc" type="number" inputmode="numeric" min="1" max="31" placeholder="1 a 31" value="${c.venc || ''}"></label>
+  <label class="field" id="fcierre">Cierre<input id="cierre" type="date" value="${orig && esTarjeta(orig) ? ymd(cierreDe(orig, periodoActual(orig))) : ''}"></label>
+  <label class="field">Vencimiento<input id="venc" type="date" value="${orig ? ymd(vencDe(orig, periodoActual(orig))) : ''}"></label>
+  <div class="hint" id="hfechas"></div>
   <button class="btn" id="ok">Guardar</button>
   ${orig ? `<a class="btn ghost" target="_blank" rel="noopener" href="${esc(linkCalendario(orig))}">📅 Recordatorio en Google Calendar</a>
             <button class="btn danger" id="borrar">Eliminar</button>` : ''}`;
@@ -402,6 +454,9 @@ function vistaFormCuenta(id) {
     $$('.sw').forEach(b => b.classList.toggle('sel', b.dataset.col === c.color));
     $$('.seg button').forEach(b => b.classList.toggle('on', b.dataset.t === c.tipo));
     $('#fcierre').hidden = c.tipo !== 'tarjeta';
+    $('#hfechas').textContent = c.tipo === 'tarjeta'
+      ? 'Las del resumen que tenés que pagar ahora. Los meses siguientes usan los mismos días; si el banco las cambia, tocá las fechas en el resumen.'
+      : 'La de la factura que tenés que pagar ahora. Los meses siguientes usan el mismo día.';
   };
   $('#nombre').oninput = pintar;
   $('#foto').onclick = async () => { const f = await elegirImagen(); if (f) { c.foto = f; pintar(); } };
@@ -412,13 +467,15 @@ function vistaFormCuenta(id) {
   if (!orig) $('#nombre').focus();
 
   $('#ok').onclick = () => {
-    const dia = s => { const n = parseInt(s, 10); return n >= 1 && n <= 31 ? n : null; };
+    const tarjeta = c.tipo === 'tarjeta', fc = $('#cierre').value, fv = $('#venc').value;
     c.nombre = $('#nombre').value.trim();
-    c.venc = dia($('#venc').value);
-    c.cierre = c.tipo === 'tarjeta' ? dia($('#cierre').value) : null;
     if (!c.nombre) return toast('Poné un nombre');
-    if (c.tipo === 'tarjeta' && !c.cierre) return toast('Poné el día de cierre (1 a 31)');
-    if (!c.venc) return toast('Poné el día de vencimiento (1 a 31)');
+    if (tarjeta && !fc) return toast('Elegí la fecha de cierre');
+    if (!fv) return toast('Elegí la fecha de vencimiento');
+    if (tarjeta && fv <= fc) return toast('El vencimiento tiene que ser después del cierre');
+    c.venc = aFecha(fv).getDate();
+    c.cierre = tarjeta ? aFecha(fc).getDate() : null;
+    c.fechas = { ...(c.fechas || {}), [(tarjeta ? fc : fv).slice(0, 7)]: tarjeta ? { cierre: fc, venc: fv } : { venc: fv } };
     if (orig) Object.assign(orig, c); else db.cuentas.push(c);
     guardar();
     if (orig) atras(`#/cuenta/${c.id}`); else reemplazar(`#/cuenta/${c.id}`);
